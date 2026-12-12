@@ -42,7 +42,7 @@ use crate::{
     types::{PyModule, PyModuleMethods},
 };
 use crate::{
-    Py, PyAny, Python,
+    Py, Python,
     sync::PyOnceLock,
     types::{PyDict, any::PyAnyMethods, dict::PyDictMethods},
 };
@@ -166,11 +166,8 @@ impl ModuleDef {
             }
         }
 
-        // Make a dummy spec, needs a `name` attribute and that seems to be sufficient
-        // for the loader system
-
-        static SIMPLE_NAMESPACE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-        let simple_ns = SIMPLE_NAMESPACE.import(py, "types", "SimpleNamespace")?;
+        // Resolve the spec factory in the interpreter constructing the module.
+        let simple_ns = py.import("types")?.getattr("SimpleNamespace")?;
 
         let kwargs = PyDict::new(py);
         kwargs.set_item("name", self.name)?;
