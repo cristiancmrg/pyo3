@@ -216,3 +216,9 @@ Use `#[pyfunction(pass_module)]` to receive the module instance that owns a call
 **Safety contract.** Audit the initializer, every exported callback, and their Rust and native dependencies. Access and release Python references while attached to their owning interpreter. Use interpreter-local lookups for Python types and names. Generated `#[pyclass]` type caches, process-wide Python references such as `intern!` and static `PyOnceLock<Py<_>>`, and unreviewed exception caches fall outside this opt-in. Keep Python objects and errors out of worker messages. A detached or foreign thread needs an explicit handoff to the owner before it can use those objects. Rust data shared across interpreters needs its own synchronization because each interpreter holds a different GIL.
 
 Declare the opted-in module as a top-level extension. Direct wrapping through `wrap_pymodule!` uses Python's import machinery, so install the extension or register its built-in before wrapping it. The [working extension](../../tests/test_utils/owned_state.rs) shows a module-local Python namespace and a shared Rust integer. The [verification guide](../../tests/subinterpreters.md) shows how to check their lifetimes.
+
+For example, each interpreter can store packets by ID in its module's dictionary. The CPython 3.14 example in `examples/own-gil-state/packet_counts.py` closes one interpreter and checks that the other retains its packets. It uses the public [interpreter API](https://docs.python.org/3.14/library/concurrent.interpreters.html#interpreter-objects).
+
+```python
+{{#include ../../examples/own-gil-state/packet_counts.py:receive}}
+```
