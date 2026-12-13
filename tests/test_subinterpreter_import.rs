@@ -4,7 +4,7 @@
 ))]
 
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(Py_3_12)]
 use pyo3::ffi;
@@ -14,10 +14,16 @@ use pyo3::prelude::*;
 mod subinterpreters;
 
 static INITIALIZATIONS: AtomicUsize = AtomicUsize::new(0);
+static FAIL_NEXT_IMPORT: AtomicBool = AtomicBool::new(false);
 
 #[pymodule]
 fn guarded_extension(_module: &Bound<'_, PyModule>) -> PyResult<()> {
     INITIALIZATIONS.fetch_add(1, Ordering::Relaxed);
+    if FAIL_NEXT_IMPORT.swap(false, Ordering::Relaxed) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "initializer failed",
+        ));
+    }
     Ok(())
 }
 
@@ -87,5 +93,24 @@ assert guarded_extension.marker is marker
 "#,
     )?;
     assert_eq!(INITIALIZATIONS.load(Ordering::Relaxed), 1);
+    // A failed execution in the owning interpreter must allow a clean retry.
+    FAIL_NEXT_IMPORT.store(true, Ordering::Relaxed);
+    runtime.run(
+        cr#"
+import sys
+del sys.modules['guarded_extension']
+try:
+    import guarded_extension
+except ValueError as error:
+    assert str(error) == 'initializer failed'
+else:
+    raise AssertionError('the initializer error was lost')
+assert 'guarded_extension' not in sys.modules
+import guarded_extension
+assert guarded_extension is not original
+assert original.marker is marker
+"#,
+    )?;
+    assert_eq!(INITIALIZATIONS.load(Ordering::Relaxed), 3);
     Ok(())
 }
