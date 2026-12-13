@@ -30,7 +30,7 @@ use core::sync::atomic::AtomicI64;
 ))]
 use portable_atomic::AtomicI64;
 
-#[cfg(not(any(PyPy, GraalPy)))]
+#[cfg(all(windows, Py_LIMITED_API, not(Py_3_10), not(any(PyPy, GraalPy))))]
 use crate::exceptions::PyImportError;
 use crate::ffi_ptr_ext::FfiPtrExt;
 #[cfg(any(not(all(Py_LIMITED_API, Py_GIL_DISABLED)), Py_3_15))]
@@ -122,48 +122,65 @@ impl ModuleDef {
         unsafe { ffi::PyModuleDef_Init(self.ffi_def.get()) }
     }
 
+    // Called with a current thread state. Use the C API here: a rejected import must
+    // not enter a PyO3 callback, which could drain pending Python references.
+    unsafe fn check_interpreter(&self) -> c_int {
+        #[cfg(all(
+            not(any(PyPy, GraalPy)),
+            not(all(windows, Py_LIMITED_API, not(Py_3_10)))
+        ))]
+        {
+            let current = unsafe { ffi::PyInterpreterState_GetID(ffi::PyInterpreterState_Get()) };
+            if current < 0 {
+                return -1;
+            }
+            match self
+                .interpreter
+                .compare_exchange(-1, current, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Err(owner) if owner != current => {
+                    unsafe {
+                        ffi::PyErr_SetString(
+                            ffi::PyExc_ImportError,
+                            c"PyO3 modules do not yet support subinterpreters, see https://github.com/PyO3/pyo3/issues/576".as_ptr(),
+                        );
+                    }
+                    return -1;
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+
+    /// Runs the exec slot of a macro-generated module.
+    ///
+    /// # Safety
+    /// The calling thread must be attached to the interpreter that owns `module`,
+    /// and `module` must be a live module for this definition.
+    pub unsafe fn exec(
+        &self,
+        module: *mut ffi::PyObject,
+        f: for<'a, 'py> fn(&'a Bound<'py, PyModule>) -> PyResult<()>,
+    ) -> c_int {
+        // Embedders can disable CPython's module compatibility check. Older
+        // Python versions also import extensions without looking at that slot.
+        if unsafe { self.check_interpreter() } < 0 {
+            return -1;
+        }
+        unsafe { crate::impl_::trampoline::module_exec(module, f) }
+    }
+
     /// Builds a module object directly. Used for [`#[pymodule]`][crate::pymodule] submodules.
     pub fn make_module(&'static self, py: Python<'_>) -> PyResult<Py<PyModule>> {
-        // Check the interpreter ID has not changed, since we currently have no way to guarantee
-        // that static data is not reused across interpreters.
-        //
-        // PyPy does not have subinterpreters, so no need to check interpreter ID.
-        //
-        // TODO: it should be possible to use the Py_mod_multiple_interpreters slot on sufficiently
-        // new Python versions to remove the need for this custom logic
-        #[cfg(not(any(PyPy, GraalPy)))]
-        {
-            // PyInterpreterState_Get is missing from python3.dll for Windows
-            // stable API on 3.9
-            #[cfg(not(all(windows, Py_LIMITED_API, not(Py_3_10))))]
-            {
-                let current_interpreter =
-                    unsafe { ffi::PyInterpreterState_GetID(ffi::PyInterpreterState_Get()) };
-                err::error_on_negative(py, current_interpreter)?;
-                if let Err(initialized_interpreter) = self.interpreter.compare_exchange(
-                    -1,
-                    current_interpreter,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    if initialized_interpreter != current_interpreter {
-                        return Err(PyImportError::new_err(
-                            "PyO3 modules do not yet support subinterpreters, see https://github.com/PyO3/pyo3/issues/576",
-                        ));
-                    }
-                }
-            }
-            #[cfg(all(windows, Py_LIMITED_API, not(Py_3_10)))]
-            {
-                // The Windows stable API before 3.10 cannot check the interpreter ID, so best that
-                // can be done to guard against subinterpreters is fail if the module is initialized
-                // twice
-                if self.module.get(py).is_some() {
-                    return Err(PyImportError::new_err(
-                        "PyO3 modules compiled for the stable API on Windows targeting Python 3.9 may only be initialized once per interpreter process",
-                    ));
-                }
-            }
+        // Check before accessing the cached module, even when its exec slot is skipped.
+        err::error_on_negative(py, unsafe { self.check_interpreter() })?;
+        #[cfg(all(windows, Py_LIMITED_API, not(Py_3_10), not(any(PyPy, GraalPy))))]
+        if self.module.get(py).is_some() {
+            // Python 3.9's python3.dll lacks PyInterpreterState_Get.
+            return Err(PyImportError::new_err(
+                "PyO3 modules compiled for the stable API on Windows targeting Python 3.9 may only be initialized once per interpreter process",
+            ));
         }
 
         // Resolve the spec factory in the interpreter constructing the module.
@@ -259,6 +276,8 @@ pub type ModuleExecSlot = unsafe extern "C" fn(*mut ffi::PyObject) -> c_int;
 const MAX_SLOTS: usize =
     // Py_mod_exec
     1 +
+    // Py_mod_multiple_interpreters
+    cfg!(all(Py_3_12, not(any(PyPy, GraalPy)))) as usize +
     // Py_mod_gil
     cfg!(Py_3_13) as usize +
     // Py_mod_name, Py_mod_doc, and Py_mod_abi
@@ -370,6 +389,22 @@ impl PyModuleSlotsBuilder {
             // Silence unused variable warning
             let _ = gil_used;
             self
+        }
+    }
+
+    pub const fn with_subinterpreters_disabled(self) -> Self {
+        // Without this slot CPython assumes a multi-phase extension supports
+        // subinterpreters that share the main interpreter's GIL.
+        cfg_select! {
+            all(Py_3_15, not(any(PyPy, GraalPy))) => self.push_value(ffi::PySlot_DATA(
+                ffi::Py_mod_multiple_interpreters,
+                ffi::Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED,
+            )),
+            all(Py_3_12, not(any(PyPy, GraalPy))) => self.push(
+                ffi::Py_mod_multiple_interpreters,
+                ffi::Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED,
+            ),
+            _ => self,
         }
     }
 
@@ -677,6 +712,7 @@ mod tests {
     fn test_build_maximal_slots() {
         let mut builder = PyModuleSlotsBuilder::new()
             .with_mod_exec(module_exec)
+            .with_subinterpreters_disabled()
             .with_name(c"test_module")
             .with_doc(c"some doc")
             .with_gil_used(false)

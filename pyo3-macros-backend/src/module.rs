@@ -568,12 +568,13 @@ fn module_initialization(
             use #pyo3_path::impl_::pymodule as impl_;
 
             unsafe extern "C" fn __pyo3_module_exec(module: *mut #pyo3_path::ffi::PyObject) -> ::core::ffi::c_int {
-                #pyo3_path::impl_::trampoline::module_exec(module, #module_exec)
+                _PYO3_DEF.exec(module, #module_exec)
             }
 
             static DOC: &'static ::core::ffi::CStr = #doc;
             static SLOTS: impl_::PrimaryModuleSlots = impl_::PyModuleSlotsBuilder::new()
                 .with_mod_exec(__pyo3_module_exec)
+                .with_subinterpreters_disabled()
                 .with_abi_info()
                 .with_gil_used(#gil_used)
                 .with_name(__PYO3_NAME)
