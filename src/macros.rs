@@ -206,6 +206,30 @@ macro_rules! wrap_pymodule {
     };
 }
 
+/// Retrieve the Python value owned by this instance of an own-GIL module.
+///
+/// Pass the Rust path of the opted-in `#[pymodule]`, a reference to the current
+/// `Bound<PyModule>`, and a fallible closure returning a `Bound<PyAny>`.
+/// The first successful call stores one strong reference in CPython's module
+/// state. Subsequent calls return the same object. A dictionary or class
+/// instance can hold multiple fields. Python's garbage collector visits the
+/// reference, including when the value points back to the module.
+///
+/// A failed factory leaves the value empty. A request made while the factory
+/// is still running raises `RuntimeError` and can be retried later. A module
+/// from a different definition raises `TypeError`.
+#[cfg(all(
+    Py_3_12,
+    not(any(Py_3_15, Py_LIMITED_API, Py_GIL_DISABLED, PyPy, GraalPy, RustPython))
+))]
+#[macro_export]
+macro_rules! pymodule_state {
+    ($definition:path, $module:expr, $factory:expr $(,)?) => {{
+        use $definition as state_owner;
+        state_owner::_PYO3_DEF.get_or_try_init_state($module, $factory)
+    }};
+}
+
 /// Add the module to the initialization table in order to make embedded Python code to use it.
 /// Module name is the argument.
 ///

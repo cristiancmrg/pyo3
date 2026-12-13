@@ -206,3 +206,13 @@ mod my_extension {
 ```
 
 Prefer a form which does not take the module where possible: an initializer which is not handed the module does not add attributes to it, so [type stub generation](type-stub.md) can keep describing the module in full.
+
+## An audited module with its own GIL
+
+On conventional CPython 3.12 through 3.14, an extension built against the full C API can declare `#[pymodule(unsafe(own_gil))]`. CPython can then load the same extension into interpreters with separate global interpreter locks. Ordinary modules keep their existing import restriction.
+
+Use `#[pyfunction(pass_module)]` to receive the module instance that owns a call. Inside the function, `pyo3::pymodule_state!(path_to_module, module, || factory.call0())` retrieves that instance's Python object. Each instance starts empty. Its first successful factory call stores a strong reference. Failure leaves the slot available for retry. The garbage collector can see the stored object and release cycles. A dict, list, or namespace can hold several variables in that one slot.
+
+**Safety contract.** Audit the initializer, every exported callback, and their Rust and native dependencies. Access and release Python references while attached to their owning interpreter. Use interpreter-local lookups for Python types and names. Generated `#[pyclass]` type caches, process-wide Python references such as `intern!` and static `PyOnceLock<Py<_>>`, and unreviewed exception caches fall outside this opt-in. Keep Python objects and errors out of worker messages. A detached or foreign thread needs an explicit handoff to the owner before it can use those objects. Rust data shared across interpreters needs its own synchronization because each interpreter holds a different GIL.
+
+Declare the opted-in module as a top-level extension. Direct wrapping through `wrap_pymodule!` uses Python's import machinery, so install the extension or register its built-in before wrapping it. The [working extension](../../tests/test_utils/owned_state.rs) shows a module-local Python namespace and a shared Rust integer. The [verification guide](../../tests/subinterpreters.md) shows how to check their lifetimes.

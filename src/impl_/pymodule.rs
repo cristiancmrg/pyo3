@@ -54,6 +54,7 @@ pub struct ModuleDef {
     #[cfg(not(all(Py_LIMITED_API, Py_GIL_DISABLED)))]
     ffi_def: UnsafeCell<ffi::PyModuleDef>,
     name: &'static CStr,
+    own_gil: bool,
     #[cfg(Py_3_15)]
     slots: &'static PyModuleSlots,
     /// Interpreter ID where module was initialized (not applicable on PyPy).
@@ -105,6 +106,7 @@ impl ModuleDef {
             #[cfg(not(all(Py_LIMITED_API, Py_GIL_DISABLED)))]
             ffi_def,
             name,
+            own_gil: false,
             #[cfg(Py_3_15)]
             slots,
             // -1 is never expected to be a valid interpreter ID
@@ -115,6 +117,49 @@ impl ModuleDef {
             interpreter: AtomicI64::new(-1),
             module: PyOnceLock::new(),
         }
+    }
+
+    /// Constructs a multi-phase module whose state is owned by each Python module instance.
+    ///
+    /// # Safety
+    ///
+    /// The extension must audit its initializer, callbacks, and dependencies for
+    /// simultaneous use in interpreters with independent GILs. Python references
+    /// must be used and released while attached to their owner. Process-wide Python
+    /// caches (including generated pyclass types) and implicit attachments to the
+    /// main interpreter are incompatible with this contract.
+    pub const unsafe fn new_own_gil(
+        name: &'static CStr,
+        doc: &'static CStr,
+        slots: &'static PrimaryModuleSlots,
+        secondary_slots: &'static SecondaryModuleSlots,
+    ) -> Self {
+        cfg_select! {
+            all(Py_3_12, not(any(Py_3_15, Py_LIMITED_API, Py_GIL_DISABLED, PyPy, GraalPy, RustPython))) => {
+                use super::pymodule_state::{State, clear, free, traverse};
+                let mut def = Self::new(name, doc, slots, secondary_slots);
+                def.own_gil = true;
+                let raw = def.ffi_def.get_mut();
+                raw.m_size = core::mem::size_of::<State>() as ffi::Py_ssize_t;
+                raw.m_traverse = Some(traverse);
+                raw.m_clear = Some(clear);
+                raw.m_free = Some(free);
+                def
+            }
+            _ => {
+                let _ = (name, doc, slots, secondary_slots);
+                panic!("unsafe(own_gil) requires GIL-enabled CPython 3.12 through 3.14 with the full C API")
+            }
+        }
+    }
+
+    #[cfg(all(
+        Py_3_12,
+        not(any(Py_3_15, Py_LIMITED_API, Py_GIL_DISABLED, PyPy, GraalPy, RustPython))
+    ))]
+    pub(super) fn owns_state(&self, module: &Bound<'_, PyModule>) -> bool {
+        // SAFETY: module is alive and attached. A matching PyModuleDef selects our layout.
+        self.own_gil && unsafe { ffi::PyModule_GetDef(module.as_ptr()) == self.ffi_def.get() }
     }
 
     #[cfg(not(all(Py_LIMITED_API, Py_GIL_DISABLED)))]
@@ -142,7 +187,7 @@ impl ModuleDef {
                     unsafe {
                         ffi::PyErr_SetString(
                             ffi::PyExc_ImportError,
-                            c"PyO3 modules do not yet support subinterpreters, see https://github.com/PyO3/pyo3/issues/576".as_ptr(),
+                            c"this PyO3 module is already owned by another interpreter and has not opted in to subinterpreter support".as_ptr(),
                         );
                     }
                     return -1;
@@ -165,7 +210,7 @@ impl ModuleDef {
     ) -> c_int {
         // Embedders can disable CPython's module compatibility check. Older
         // Python versions also import extensions without looking at that slot.
-        if unsafe { self.check_interpreter() } < 0 {
+        if !self.own_gil && unsafe { self.check_interpreter() } < 0 {
             return -1;
         }
         unsafe { crate::impl_::trampoline::module_exec(module, f) }
@@ -173,6 +218,24 @@ impl ModuleDef {
 
     /// Builds a module object directly. Used for [`#[pymodule]`][crate::pymodule] submodules.
     pub fn make_module(&'static self, py: Python<'_>) -> PyResult<Py<PyModule>> {
+        #[cfg(all(
+            Py_3_12,
+            not(any(Py_3_15, Py_LIMITED_API, Py_GIL_DISABLED, PyPy, GraalPy, RustPython))
+        ))]
+        if self.own_gil {
+            // Let importlib own the cache, locking, and retry behavior in this interpreter.
+            // A custom loader or sys.modules entry can return an unrelated object.
+            let imported =
+                unsafe { ffi::PyImport_ImportModule(self.name.as_ptr()).assume_owned_or_err(py) }?;
+            if let Ok(module) = imported.cast_into::<PyModule>() {
+                if self.owns_state(&module) {
+                    return Ok(module.unbind());
+                }
+            }
+            return Err(crate::exceptions::PyImportError::new_err(
+                "import returned a different module than the requested own-GIL extension",
+            ));
+        }
         // Check before accessing the cached module, even when its exec slot is skipped.
         err::error_on_negative(py, unsafe { self.check_interpreter() })?;
         #[cfg(all(windows, Py_LIMITED_API, not(Py_3_10), not(any(PyPy, GraalPy))))]
@@ -404,6 +467,15 @@ impl PyModuleSlotsBuilder {
                 ffi::Py_mod_multiple_interpreters,
                 ffi::Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED,
             ),
+            _ => self,
+        }
+    }
+
+    pub const fn with_own_gil(self) -> Self {
+        cfg_select! {
+            all(Py_3_12, not(any(Py_3_15, Py_LIMITED_API, Py_GIL_DISABLED, PyPy, GraalPy, RustPython))) =>
+                self.push(ffi::Py_mod_multiple_interpreters, ffi::Py_MOD_PER_INTERPRETER_GIL_SUPPORTED),
+            // new_own_gil rejects unsupported targets during const evaluation.
             _ => self,
         }
     }

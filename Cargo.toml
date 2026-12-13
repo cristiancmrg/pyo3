@@ -413,6 +413,10 @@ name = "test_static_slots"
 required-features = ["macros"]
 
 [[test]]
+name = "test_subinterpreter_callbacks"
+required-features = ["macros"]
+
+[[test]]
 name = "test_subinterpreter_import"
 required-features = ["macros"]
 

@@ -1,41 +1,71 @@
-# Verify module state across an interpreter restart
+# Verify an own-GIL extension
 
-The restart test creates two CPython interpreters in one process. Each has its own global interpreter lock (GIL) and imports the same small Rust extension. Each module instance owns one Python object. The test destroys the first interpreter, checks that its module was freed, then creates a replacement. The second interpreter must still return the exact object it held before the restart.
+The `owned_state` example is a Rust extension declared with `#[pymodule(unsafe(own_gil))]`. Each imported module owns one Python object. That object can hold many fields. The library also has one Rust integer shared by all its module instances. The tests check each kind of state before and after an interpreter ends. [Extension source](test_utils/owned_state.rs) · [Build manifest](../examples/own-gil-state/Cargo.toml) · [Opt-in contract](../guide/src/module.md#an-audited-module-with-its-own-gil)
 
-## Run the checks
+## Run on Windows
 
-From the PyO3 checkout, select a conventional CPython 3.12, 3.13, or 3.14 installation with development libraries. On Windows, put its directory first on the DLL search path. For a standard Python 3.13 installation, run these PowerShell commands.
+Use GIL-enabled CPython 3.12, 3.13, or 3.14 with its development libraries. From the lab root, one command builds the extension and runs all eight suites.
+
+```powershell
+.\Test-Subinterpreters.ps1 -PythonExe "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe"
+```
+
+The runner exercises the same source twice in separate processes. First CPython imports the registered built-in. Then it imports the compiled `.pyd`. The test checks which loader actually supplied the module. Each state run must report one passing Rust test. That test drives all the cases in the table.
+
+From a standalone PyO3 checkout, these commands run the built-in case, the callback checks, and the ordinary import guard.
 
 ```powershell
 $env:PYO3_PYTHON = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'
 $env:PATH = "$(Split-Path -Parent $env:PYO3_PYTHON);$env:PATH"
-cargo test -p pyo3 --test test_subinterpreter_state
-cargo test -p pyo3 --test test_subinterpreter_import
+cargo test -p pyo3 --test test_subinterpreter_state --test test_subinterpreter_callbacks --test test_subinterpreter_import
 ```
 
-Expect **one passed test from each command**. Each test owns the Python runtime in its own executable. A result of `0 passed` means the selected build skipped the case. Leave Python assertions enabled.
+To repeat the state test with the on-disk extension from the same checkout, run the following commands. The final line returns subsequent test runs to built-in registration.
 
-## What to look for
+```powershell
+$target = Join-Path $PWD 'target/own-gil-example'
+cargo build --manifest-path examples/own-gil-state/Cargo.toml --target-dir $target
+$env:PYO3_TEST_OWN_GIL_EXTENSION_DIR = Join-Path $target 'debug'
+Copy-Item "$target/debug/owned_state.dll" "$target/debug/owned_state.pyd" -Force
+cargo test -p pyo3 --test test_subinterpreter_state
+Remove-Item Env:PYO3_TEST_OWN_GIL_EXTENSION_DIR
+```
 
-The first command exercises every row below. The Rust test manages interpreter lifetimes. The Python checks run inside the selected interpreter. [Restart test](test_subinterpreter_state.rs) · [Python checks](test_utils/subinterpreter_state.py)
+Leave Python assertions enabled. A target reporting zero tests skipped the case. The lab runner treats that as a failure.
 
-| Edge case | How the test checks it |
+## Module state, retry, and cleanup
+
+The Rust test controls when interpreters start and end. The Python assertions run inside each interpreter. [Lifecycle test](test_subinterpreter_state.rs) · [Python checks](test_utils/subinterpreter_state.py)
+
+| Case | How to tell it works |
 | --- | --- |
-| Two live interpreters | Give the first object the label `first` and the second `survivor`. Revisit both and check each object's identity and label. |
-| Initialization fails | A factory raises `ValueError`. The caller sees that error and can try again on the same module. |
-| Initialization calls itself | A factory asks for the same value before it has finished. The inner call raises `RuntimeError`. A later independent call succeeds. |
-| Repeated lookup | Count successful factory calls. Two requests return the same object after exactly one successful call. Importing the module again also returns the original module. |
-| One interpreter ends | Count module destructor calls in Rust. The count rises from zero to one when the first interpreter ends. Read the survivor's object before creating the replacement. |
-| Repeated restart | Create and destroy two replacements in succession. Each starts empty, accepts its own label, and leaves the survivor's object intact. |
-| Two modules in one interpreter | Keep the original module alive, remove its import-cache entry, and import again. The second module gets a separate value. |
-| The module owns the last reference | Drop the caller's reference, run garbage collection, and read the same object back through the module. |
-| The value points back to the module | Make a reference cycle, release both objects, and run garbage collection. Weak references to both must report that the objects are gone. |
-| The stored value is `None` | Store `None`, then supply a factory that would raise if called. The second lookup returns `None`. |
+| Two live interpreters | Store objects labelled `first` and `survivor`. Each interpreter retrieves its own original object and label. |
+| Repeated reads | Two requests run the successful factory once. An ordinary reimport returns the original module. |
+| Failed factory | A factory raises `ValueError`. Python receives that error. The same module can try again. On builds that unwind, a Rust factory in the helper module also panics. Python receives `BaseException` and the slot accepts a retry. |
+| Recursive or overlapping factories | A factory calls back into its own slot. Separately, a Python thread pauses inside a factory while another thread requests the value. The competing request gets `RuntimeError`. After the first thread finishes, both callers can retrieve the published value. |
+| Wrong module definition | Pass the example module to a helper that requests another extension's native storage. It gets `TypeError`. Direct wrapping of the helper's own registered module returns its current interpreter's instance. |
+| Teardown | Put a Rust drop marker on the first stored value. Its count rises from zero to one when the first interpreter ends. Check the survivor's object before creating a replacement. |
+| Two successive restarts | Each replacement starts empty and creates a new value. The survivor still returns its original object after both replacements exit. |
+| Failed extension import | Temporarily remove the default factory used by the real Rust module initializer. Import raises `AttributeError` and leaves no cache entry. Restore the factory and import again. The new module works and the original instance remains usable. |
+| Separate modules in one interpreter | Keep the original module alive and import a second instance after removing the import-cache entry. Each owns a different value. |
+| Last reference and cycles | Release the caller's reference and collect garbage. The module still returns the same value. Then point that value back to its module, release both, and collect again. Weak references show that both objects were released. |
+| Default and empty-looking values | Calling without a factory creates a namespace. A factory returning `None` runs once. Later requests return the cached `None`. |
 
-The second command checks ordinary `#[pymodule]` extensions. On the builds above, a checked shared-GIL interpreter tries the first import before the main interpreter has used the extension. The main interpreter then imports it and stores a marker. Checked shared-GIL, own-GIL, and unchecked shared-GIL interpreters each try twice. Every rejected import must raise `ImportError`, leave the import cache empty, and skip the Rust initializer. The main module still has its original marker and its initializer has run once. Finally, the test removes the main import-cache entry, makes the next Rust initializer raise `ValueError`, and retries. The error must reach Python, the failed module must leave the import cache, and the retry must return a fresh module. [Import test](test_subinterpreter_import.rs)
+## Handoff and sharing variables
 
-## What the result covers
+A Rust producer sends a target interpreter ID, an optional signed integer, and a reply channel. The thread that owns the interpreters calls Python. It copies the integer result into the reply and releases the Python reference before switching interpreters. The test uses CPython's interpreter IDs to distinguish a live interpreter from a replacement. [Handoff test](test_utils/subinterpreter_handoff.rs)
 
-The positive fixture registers a built-in extension using CPython's multi-phase module definition. Its Python-callable function uses PyO3 and stores one owned reference in CPython's per-module memory. The module tells the garbage collector how to visit and release that reference. The low-level declaration applies only to this fixture. [CPython module isolation](https://docs.python.org/3.14/howto/isolating-extensions.html)
+| Case | Expected observation |
+| --- | --- |
+| Copy a value between interpreters | The first interpreter's list sums to `-1`. Send that sum to the survivor and add `43` there. The survivor's list sums to `42`. The source still sums to `-1`. |
+| Copy into a replacement | Its new list starts empty. Copy the survivor's `42` and add `43`. The replacement reads `85` and the survivor still reads `42`. |
+| Address an ended interpreter | The producer receives an error for the retired ID. A following request to a live interpreter succeeds. Both replacement generations exercise this check. |
+| Deliberately share Rust data | One interpreter adds `10` to the library's atomic counter and the other adds `32`. Both live interpreters and both replacements read `42`. Python lists stay in their own module's storage. |
 
-Ordinary PyO3 modules declare their restriction through CPython's module slot on supported builds. A separate owner check covers imports when an embedder disables the slot check. After one interpreter claims the module, another receives an import error. The legacy Windows stable ABI targeting Python 3.9 lacks the interpreter-ID check used here. General extension opt-in, foreign-thread attachment, deferred reference release, free-threaded builds, and the Python 3.15 export path need separate runtime coverage.
+## Callback and ordinary-module controls
+
+The callback test leaves a main-interpreter object awaiting release after an unattached Rust thread drops its handle. Subinterpreter callbacks detach, resume, and exit. The object's weak reference stays live until a main-interpreter callback drains the queue. A bad integer argument raises `TypeError`. On builds that unwind, a Rust panic reaches Python with its original message as `PanicException` in the main interpreter and the built-in `BaseException` in an opted-in subinterpreter. [Callback test](test_subinterpreter_callbacks.rs)
+
+The ordinary import test checks extensions that use the default `#[pymodule]` declaration. Strict interpreters reject the import before the Rust initializer runs. Once the main interpreter owns an ordinary module, a second interpreter with compatibility checks disabled also rejects it. The main interpreter keeps its original value and can retry a deliberately failed import. The legacy Windows stable ABI targeting Python 3.9 lacks the interpreter-ID check used for this fallback. [Import test](test_subinterpreter_import.rs)
+
+The tested opt-in targets conventional CPython 3.12–3.14 with the full C API. It requires an audit of every callback and dependency. Foreign-thread attachment and detached release of subinterpreter-owned Python objects need separate ownership support. [CPython module isolation](https://docs.python.org/3.14/howto/isolating-extensions.html)

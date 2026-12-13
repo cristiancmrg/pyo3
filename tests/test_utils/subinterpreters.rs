@@ -99,6 +99,46 @@ impl Interpreter<'_> {
     pub fn run(&self, code: &CStr) -> Result<(), String> {
         run(self.state, code)
     }
+
+    #[cfg(Py_3_12)]
+    #[allow(dead_code, reason = "used by the module-state test executable")]
+    pub fn id(&self) -> i64 {
+        with_current(self.state, || {
+            // SAFETY: this interpreter is current throughout the call.
+            unsafe { ffi::PyInterpreterState_GetID(ffi::PyInterpreterState_Get()) }
+        })
+    }
+
+    #[cfg(Py_3_12)]
+    #[allow(dead_code, reason = "used by the module-state test executable")]
+    pub fn call_integer(&self, name: &CStr, value: Option<i64>) -> Result<i64, String> {
+        with_current(self.state, || {
+            // SAFETY: __main__ is borrowed from the current interpreter. The
+            // call creates a new reference. Copy its value and release it here.
+            let number = unsafe {
+                let main = ffi::PyImport_AddModule(c"__main__".as_ptr());
+                let object = if main.is_null() {
+                    std::ptr::null_mut()
+                } else if let Some(value) = value {
+                    ffi::PyObject_CallMethod(main, name.as_ptr(), c"L".as_ptr(), value)
+                } else {
+                    ffi::PyObject_CallMethod(main, name.as_ptr(), std::ptr::null())
+                };
+                if object.is_null() {
+                    ffi::PyErr_Print();
+                    return Err("Python handoff failed; see the traceback".into());
+                }
+                let result = ffi::PyLong_AsLongLong(object);
+                ffi::Py_DECREF(object);
+                if !ffi::PyErr_Occurred().is_null() {
+                    ffi::PyErr_Print();
+                    return Err("handoff reply was not a signed 64-bit integer".into());
+                }
+                result
+            };
+            Ok(number)
+        })
+    }
 }
 
 impl Drop for Interpreter<'_> {
@@ -118,17 +158,27 @@ impl Drop for Interpreter<'_> {
 }
 
 fn run(state: *mut ffi::PyThreadState, code: &CStr) -> Result<(), String> {
-    // SAFETY: Both callers own this detached state on the current thread.
-    // Only a status code leaves the interpreter.
-    let result = unsafe {
-        ffi::PyEval_RestoreThread(state);
-        let result = ffi::PyRun_SimpleString(code.as_ptr());
-        ffi::PyEval_SaveThread();
-        result
-    };
+    let result = with_current(state, || {
+        // SAFETY: code is null-terminated and state is current.
+        unsafe { ffi::PyRun_SimpleString(code.as_ptr()) }
+    });
     if result == 0 {
         Ok(())
     } else {
         Err("Python code failed; see the traceback".into())
     }
+}
+
+fn with_current<T>(state: *mut ffi::PyThreadState, operation: impl FnOnce() -> T) -> T {
+    struct Detach;
+    impl Drop for Detach {
+        fn drop(&mut self) {
+            // SAFETY: the owner restored this thread state before the operation.
+            unsafe { ffi::PyEval_SaveThread() };
+        }
+    }
+    // SAFETY: each caller owns this detached state on the current OS thread.
+    unsafe { ffi::PyEval_RestoreThread(state) };
+    let _detach = Detach;
+    operation()
 }

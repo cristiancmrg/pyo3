@@ -452,10 +452,10 @@ pub fn from_py_with_with_default<'a, 'py, T>(
 /// single string.)
 #[cold]
 pub fn argument_extraction_error(py: Python<'_>, arg_name: &str, error: PyErr) -> PyErr {
-    if let Ok(msg) = crate::py_format!(py, "while processing '{arg_name}'") {
-        let _ = error
-            .value(py)
-            .call_method1(crate::intern!(py, "add_note"), (msg,));
+    if let Ok(msg) =
+        crate::types::PyString::from_fmt(py, format_args!("while processing '{arg_name}'"))
+    {
+        let _ = error.value(py).call_method1("add_note", (msg,));
     };
     error
 }
