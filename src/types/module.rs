@@ -443,13 +443,13 @@ impl<'py> PyModuleMethods<'py> for Bound<'py, PyModule> {
     }
 
     fn index(&self) -> PyResult<Bound<'py, PyList>> {
-        let __all__ = __all__(self.py());
-        match self.getattr(__all__) {
+        let name = PyString::new(self.py(), "__all__");
+        match self.getattr(&name) {
             Ok(idx) => idx.cast_into().map_err(PyErr::from),
             Err(err) => {
                 if err.is_instance_of::<exceptions::PyAttributeError>(self.py()) {
                     let l = PyList::empty(self.py());
-                    self.setattr(__all__, &l)?;
+                    self.setattr(name, &l)?;
                     Ok(l)
                 } else {
                     Err(err)
@@ -537,7 +537,7 @@ impl<'py> PyModuleMethods<'py> for Bound<'py, PyModule> {
         T: IntoPyCallbackOutput<'py, Py<PyAny>>,
     {
         fn inner(module: &Bound<'_, PyModule>, object: Bound<'_, PyAny>) -> PyResult<()> {
-            let name = object.getattr(__name__(module.py()))?;
+            let name = object.getattr("__name__")?;
             module.add(name.cast_into::<PyString>()?, object)
         }
 
@@ -556,7 +556,7 @@ impl<'py> PyModuleMethods<'py> for Bound<'py, PyModule> {
     }
 
     fn add_function(&self, fun: Bound<'_, PyCFunction>) -> PyResult<()> {
-        let name = fun.getattr(__name__(self.py()))?;
+        let name = fun.getattr("__name__")?;
         self.add(name.cast_into::<PyString>()?, fun)
     }
 
@@ -576,14 +576,6 @@ impl<'py> PyModuleMethods<'py> for Bound<'py, PyModule> {
         #[cfg(any(Py_LIMITED_API, not(Py_GIL_DISABLED)))]
         Ok(())
     }
-}
-
-fn __all__(py: Python<'_>) -> &Bound<'_, PyString> {
-    intern!(py, "__all__")
-}
-
-fn __name__(py: Python<'_>) -> &Bound<'_, PyString> {
-    intern!(py, "__name__")
 }
 
 #[cfg(test)]

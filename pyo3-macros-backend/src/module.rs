@@ -40,6 +40,7 @@ pub struct PyModuleOptions {
     module: Option<ModuleAttribute>,
     submodule: Option<kw::submodule>,
     gil_used: Option<GILUsedAttribute>,
+    own_gil: Option<syn::Token![unsafe]>,
 }
 
 impl Parse for PyModuleOptions {
@@ -88,6 +89,7 @@ impl PyModuleOptions {
                     PyModulePyO3Option::GILUsed(gil_used) => {
                         set_option!(gil_used)
                     }
+                    PyModulePyO3Option::OwnGil(own_gil) => set_option!(own_gil),
                 }
 
                 Ok(())
@@ -121,7 +123,8 @@ pub fn pymodule_module_impl(
     let doc = get_doc(attrs, None);
     let name = options
         .name
-        .map_or_else(|| ident.unraw(), |name| name.value.0);
+        .as_ref()
+        .map_or_else(|| ident.unraw(), |name| name.value.0.clone());
     let full_name = if let Some(module) = &options.module {
         format!("{}.{}", module.value.value(), name)
     } else {
@@ -171,6 +174,21 @@ pub fn pymodule_module_impl(
     let mut pymodule_init_takes_module = false;
     let mut module_consts = Vec::new();
     let mut module_consts_cfg_attrs = Vec::new();
+    let mut conditional_errors = Vec::new();
+    let mut check_own_gil_export =
+        |span: Span, attrs: &[syn::Attribute], message: &str| -> Result<()> {
+            if options.own_gil.is_some() {
+                let cfg = get_cfg_attributes(attrs);
+                if cfg.is_empty() {
+                    return Err(syn::Error::new(span, message));
+                }
+                // A disabled item is never exported. Let rustc evaluate its cfg.
+                conditional_errors
+                    .push(quote_spanned! { span => #(#cfg)* ::core::compile_error!(#message); });
+            }
+            Ok(())
+        };
+    const PYCLASS_ERROR: &str = "an own-GIL module cannot export a #[pyclass] type; its Python type is cached across interpreters";
 
     let _: Vec<()> = (*items).iter_mut().map(|item|{
         match item {
@@ -257,6 +275,7 @@ pub fn pymodule_module_impl(
                         &["prelude", "pyclass"],
                     )
                 {
+                    check_own_gil_export(item_struct.ident.span(), &item_struct.attrs, PYCLASS_ERROR)?;
                     module_items.push(item_struct.ident.clone());
                     module_items_cfg_attrs.push(get_cfg_attributes(&item_struct.attrs));
                     if !has_pyo3_module_declared::<PyClassPyO3Option>(
@@ -281,6 +300,7 @@ pub fn pymodule_module_impl(
                         &["prelude", "pyclass"],
                     )
                 {
+                    check_own_gil_export(item_enum.ident.span(), &item_enum.attrs, PYCLASS_ERROR)?;
                     module_items.push(item_enum.ident.clone());
                     module_items_cfg_attrs.push(get_cfg_attributes(&item_enum.attrs));
                     if !has_pyo3_module_declared::<PyClassPyO3Option>(
@@ -305,6 +325,8 @@ pub fn pymodule_module_impl(
                         &["prelude", "pymodule"],
                     )
                 {
+                    check_own_gil_export(item_mod.ident.span(), &item_mod.attrs,
+                        "an own-GIL module must import separately registered extensions; nested #[pymodule] definitions have no Python import hook")?;
                     module_items.push(item_mod.ident.clone());
                     module_items_cfg_attrs.push(get_cfg_attributes(&item_mod.attrs));
                     if !has_pyo3_module_declared::<PyModulePyO3Option>(
@@ -418,15 +440,13 @@ pub fn pymodule_module_impl(
     #[cfg(not(feature = "experimental-inspect"))]
     let introspection_id = quote! {};
 
-    let gil_used = options.gil_used.is_some_and(|op| op.value.value);
-
     let initialization = module_initialization(
         &full_name,
         &name,
         ctx,
         quote! { __pyo3_pymodule },
         options.submodule.is_some(),
-        gil_used,
+        &options,
         doc.as_ref(),
     )?;
 
@@ -436,6 +456,7 @@ pub fn pymodule_module_impl(
         #(#attrs)*
         #vis #mod_token #ident {
             #(#items)*
+            #(#conditional_errors)*
 
             #initialization
             #introspection
@@ -474,11 +495,10 @@ pub fn pymodule_function_impl(
     let ident = &function.sig.ident;
     let name = options
         .name
-        .map_or_else(|| ident.unraw(), |name| name.value.0);
+        .as_ref()
+        .map_or_else(|| ident.unraw(), |name| name.value.0.clone());
     let vis = &function.vis;
     let doc = get_doc(&function.attrs, None);
-
-    let gil_used = options.gil_used.is_some_and(|op| op.value.value);
 
     let initialization = module_initialization(
         &name.to_string(),
@@ -486,7 +506,7 @@ pub fn pymodule_function_impl(
         ctx,
         quote! { ModuleExec::__pyo3_module_exec },
         false,
-        gil_used,
+        &options,
         doc.as_ref(),
     )?;
 
@@ -540,7 +560,7 @@ fn module_initialization(
     ctx: &Ctx,
     module_exec: TokenStream,
     is_submodule: bool,
-    gil_used: bool,
+    options: &PyModuleOptions,
     doc: Option<&PythonDoc>,
 ) -> Result<TokenStream> {
     let Ctx { pyo3_path, .. } = ctx;
@@ -551,6 +571,21 @@ fn module_initialization(
         doc.to_cstr_stream(ctx)?
     } else {
         c"".into_token_stream()
+    };
+
+    let gil_used = options.gil_used.as_ref().is_some_and(|op| op.value.value);
+    let args = quote! { __PYO3_NAME, DOC, &SLOTS, &SECONDARY_SLOTS };
+    let (interpreter_slot, module_def) = if let Some(unsafety) = options.own_gil {
+        ensure_spanned!(options.submodule.is_none(), unsafety.span() => "own-GIL modules need their own Python import hook; declare this extension as a top-level #[pymodule]");
+        (
+            quote! { with_own_gil() },
+            quote_spanned! { unsafety.span() => unsafe { impl_::ModuleDef::new_own_gil(#args) } },
+        )
+    } else {
+        (
+            quote! { with_subinterpreters_disabled() },
+            quote! { impl_::ModuleDef::new(#args) },
+        )
     };
 
     let mut result = quote! {
@@ -568,12 +603,13 @@ fn module_initialization(
             use #pyo3_path::impl_::pymodule as impl_;
 
             unsafe extern "C" fn __pyo3_module_exec(module: *mut #pyo3_path::ffi::PyObject) -> ::core::ffi::c_int {
-                #pyo3_path::impl_::trampoline::module_exec(module, #module_exec)
+                _PYO3_DEF.exec(module, #module_exec)
             }
 
             static DOC: &'static ::core::ffi::CStr = #doc;
             static SLOTS: impl_::PrimaryModuleSlots = impl_::PyModuleSlotsBuilder::new()
                 .with_mod_exec(__pyo3_module_exec)
+                .#interpreter_slot
                 .with_abi_info()
                 .with_gil_used(#gil_used)
                 .with_name(__PYO3_NAME)
@@ -584,7 +620,7 @@ fn module_initialization(
             // Since the macros need to be written agnostic to the Python version
             // we need to explicitly pass the name and docstring for PyModuleDef
             // initialization.
-            impl_::ModuleDef::new(__PYO3_NAME, DOC, &SLOTS, &SECONDARY_SLOTS)
+            #module_def
         };
     };
     if !is_submodule {
@@ -748,6 +784,7 @@ enum PyModulePyO3Option {
     Name(NameAttribute),
     Module(ModuleAttribute),
     GILUsed(GILUsedAttribute),
+    OwnGil(syn::Token![unsafe]),
 }
 
 impl Parse for PyModulePyO3Option {
@@ -763,6 +800,17 @@ impl Parse for PyModulePyO3Option {
             input.parse().map(PyModulePyO3Option::Submodule)
         } else if lookahead.peek(attributes::kw::gil_used) {
             input.parse().map(PyModulePyO3Option::GILUsed)
+        } else if input.peek(kw::own_gil) {
+            Err(input.error("own-GIL support requires an audit; use unsafe(own_gil)"))
+        } else if lookahead.peek(syn::Token![unsafe]) {
+            let unsafety = input.parse()?;
+            let content;
+            syn::parenthesized!(content in input);
+            content.parse::<kw::own_gil>()?;
+            if !content.is_empty() {
+                return Err(content.error("expected only own_gil inside unsafe(...)"));
+            }
+            Ok(Self::OwnGil(unsafety))
         } else {
             Err(lookahead.error())
         }

@@ -6,8 +6,6 @@ use crate::ffi_ptr_ext::FfiPtrExt;
 #[cfg(feature = "experimental-inspect")]
 use crate::inspect::PyStaticExpr;
 use crate::instance::Bound;
-#[cfg(Py_3_11)]
-use crate::intern;
 #[cfg(wip_feature_std)]
 use crate::panic::PanicException;
 use crate::platform::prelude::*;
@@ -289,7 +287,12 @@ impl PyErr {
         let state = PyErrStateNormalized::take(py)?;
 
         #[cfg(wip_feature_std)]
-        if PanicException::is_exact_type_of(state.pvalue.bind(py)) {
+        // The runtime uses Python's built-in BaseException for Rust panics in
+        // subinterpreters. Looking up PanicException here would create or reuse
+        // the process-cached class even while fetching an ordinary Python error.
+        if !crate::internal::state::in_subinterpreter(py)
+            && PanicException::is_exact_type_of(state.pvalue.bind(py))
+        {
             Self::print_panic_and_unwind(py, state)
         }
 
@@ -622,8 +625,7 @@ impl PyErr {
         py: Python<'_>,
         note: N,
     ) -> PyResult<()> {
-        self.value(py)
-            .call_method1(intern!(py, "add_note"), (note,))?;
+        self.value(py).call_method1("add_note", (note,))?;
         Ok(())
     }
 

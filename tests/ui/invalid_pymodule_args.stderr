@@ -1,4 +1,4 @@
-error: expected one of: `name`, `crate`, `module`, `submodule`, `gil_used`
+error: expected one of: `name`, `crate`, `module`, `submodule`, `gil_used`, `unsafe`
  --> tests/ui/invalid_pymodule_args.rs:3:12
   |
 3 | #[pymodule(some_arg)]
@@ -28,4 +28,40 @@ error: `name` may only be specified once
 16 | #[pyo3::pymodule(gil_used = false, gil_used = true, name = "foo", name = "bar")]
    |                                                                   ^^^^
 
-error: aborting due to 5 previous errors
+error: own-GIL support requires an audit; use unsafe(own_gil)
+  --> tests/ui/invalid_pymodule_args.rs:21:12
+   |
+21 | #[pymodule(own_gil)]
+   |            ^^^^^^^
+
+error: `own_gil` may only be specified once
+  --> tests/ui/invalid_pymodule_args.rs:25:29
+   |
+25 | #[pymodule(unsafe(own_gil), unsafe(own_gil))]
+   |                             ^^^^^^
+
+error: own-GIL modules need their own Python import hook; declare this extension as a top-level #[pymodule]
+  --> tests/ui/invalid_pymodule_args.rs:29:23
+   |
+29 | #[pymodule(submodule, unsafe(own_gil))]
+   |                       ^^^^^^
+
+error: an own-GIL module cannot export a #[pyclass] type; its Python type is cached across interpreters
+  --> tests/ui/invalid_pymodule_args.rs:38:12
+   |
+38 |     struct SharedType;
+   |            ^^^^^^^^^^
+
+error: an own-GIL module cannot export a #[pyclass] type; its Python type is cached across interpreters
+  --> tests/ui/invalid_pymodule_args.rs:42:10
+   |
+42 |     enum SharedEnum { Value }
+   |          ^^^^^^^^^^
+
+error: an own-GIL module must import separately registered extensions; nested #[pymodule] definitions have no Python import hook
+  --> tests/ui/invalid_pymodule_args.rs:51:9
+   |
+51 |     mod child {}
+   |         ^^^^^
+
+error: aborting due to 11 previous errors

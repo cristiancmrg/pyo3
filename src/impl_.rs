@@ -26,6 +26,11 @@ pub mod pyclass_init;
 pub mod pyfunction;
 pub mod pymethods;
 pub mod pymodule;
+#[cfg(all(
+    Py_3_12,
+    not(any(Py_3_15, Py_LIMITED_API, Py_GIL_DISABLED, PyPy, GraalPy, RustPython))
+))]
+pub(crate) mod pymodule_state;
 #[doc(hidden)]
 pub mod trampoline;
 pub mod unindent;

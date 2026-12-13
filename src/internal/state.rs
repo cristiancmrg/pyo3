@@ -244,6 +244,12 @@ impl ReferencePool {
 
     #[cold]
     fn drop_deferred_references_slow(&self, py: Python<'_>) {
+        // The shared queue contains main-interpreter references. An audited
+        // subinterpreter extension must release its own references while its
+        // interpreter is attached. Leave the work pending for the main GIL.
+        if in_subinterpreter(py) {
+            return;
+        }
         // Compare and swap the dirty flag to false avoids multiple threads from having
         // contention on the mutex.
         if self
@@ -268,6 +274,19 @@ impl ReferencePool {
         for obj in decrefs {
             obj.drop_ref(py);
         }
+    }
+}
+
+/// Whether this callback is in a subinterpreter on a build supporting our own-GIL opt-in.
+#[cfg(any(wip_feature_std, not(pyo3_disable_reference_pool)))]
+#[inline]
+pub(crate) fn in_subinterpreter(_py: Python<'_>) -> bool {
+    cfg_select! {
+        all(Py_3_12, not(any(Py_3_15, Py_LIMITED_API, Py_GIL_DISABLED, PyPy, GraalPy, RustPython))) => {
+            // SAFETY: the Python token proves a thread state is attached.
+            unsafe { ffi::PyInterpreterState_Get() != ffi::PyInterpreterState_Main() }
+        }
+        _ => false,
     }
 }
 

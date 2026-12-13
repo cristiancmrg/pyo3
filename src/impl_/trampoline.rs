@@ -333,7 +333,7 @@ where
 {
     let py_err = match panic_result {
         Ok(result) => return result_into_callback_output(py, result),
-        Err(payload) => PanicException::from_panic_payload(payload),
+        Err(payload) => PanicException::from_panic_payload(py, payload),
     };
     py_err.restore(py);
     R::ERR_VALUE
@@ -376,7 +376,7 @@ where
 
     let result = cfg_select! {
         wip_feature_std => std::panic::catch_unwind(move || body(py))
-            .unwrap_or_else(|payload| Err(PanicException::from_panic_payload(payload))),
+            .unwrap_or_else(|payload| Err(PanicException::from_panic_payload(py, payload))),
 
         _ => body(py),
     };

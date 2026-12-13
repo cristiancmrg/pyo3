@@ -96,7 +96,7 @@ impl Coroutine {
             all(wip_feature_std, panic = "unwind") => {
                 std::panic::catch_unwind(core::panic::AssertUnwindSafe(poll)).map_err(|payload| {
                     self.close();
-                    PanicException::from_panic_payload(payload)
+                    PanicException::from_panic_payload(py, payload)
                 })?
             },
 

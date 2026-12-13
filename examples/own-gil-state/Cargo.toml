@@ -1,0 +1,17 @@
+[package]
+name = "own-gil-state-example"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[lib]
+name = "owned_state"
+# Also compiled into the embedding test. Keep the source in the root crate's package.
+path = "../../tests/test_utils/owned_state.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { path = "../.." }
+
+[workspace]
