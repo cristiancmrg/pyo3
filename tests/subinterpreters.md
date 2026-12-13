@@ -4,34 +4,30 @@ The `owned_state` example is a Rust extension declared with `#[pymodule(unsafe(o
 
 ## Run on Windows
 
-Use GIL-enabled CPython 3.12, 3.13, or 3.14 with its development libraries. From the lab root, one command builds the extension and runs all eight suites.
+From the PyO3 repository root, open PowerShell. Select a conventional CPython 3.12, 3.13 or 3.14 installation with its development libraries. This example selects 3.13 with the Windows Python launcher. You can also set `PYO3_PYTHON` to the full path to your Python executable.
 
 ```powershell
-.\Test-Subinterpreters.ps1 -PythonExe "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe"
-```
-
-The runner exercises the same source twice in separate processes. First CPython imports the registered built-in. Then it imports the compiled `.pyd`. The test checks which loader actually supplied the module. Each state run must report one passing Rust test. That test drives all the cases in the table.
-
-From a standalone PyO3 checkout, these commands run the built-in case, the callback checks, and the ordinary import guard.
-
-```powershell
-$env:PYO3_PYTHON = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'
+$env:PYO3_PYTHON = py -3.13 -c "import sys; print(sys.executable)"
 $env:PATH = "$(Split-Path -Parent $env:PYO3_PYTHON);$env:PATH"
+Remove-Item Env:PYO3_TEST_OWN_GIL_EXTENSION_DIR -ErrorAction SilentlyContinue
 cargo test -p pyo3 --test test_subinterpreter_state --test test_subinterpreter_callbacks --test test_subinterpreter_import
 ```
 
-To repeat the state test with the on-disk extension from the same checkout, run the following commands. The final line returns subsequent test runs to built-in registration.
+Cargo tests the registered built-in extension, callback ownership and the import restriction for ordinary modules. Each of the three test binaries must report one passing test on a supported build. A count of zero means the corresponding cases did not run. Leave Python assertions enabled so CPython executes the checks inside each interpreter.
+
+To repeat the state and restart checks with the same Rust extension loaded from disk, build the example and give the state test its import directory. On Windows, Python imports the compiled DLL with a `.pyd` filename. The test verifies the loader and must again report one passing test.
 
 ```powershell
 $target = Join-Path $PWD 'target/own-gil-example'
 cargo build --manifest-path examples/own-gil-state/Cargo.toml --target-dir $target
-$env:PYO3_TEST_OWN_GIL_EXTENSION_DIR = Join-Path $target 'debug'
 Copy-Item "$target/debug/owned_state.dll" "$target/debug/owned_state.pyd" -Force
-cargo test -p pyo3 --test test_subinterpreter_state
-Remove-Item Env:PYO3_TEST_OWN_GIL_EXTENSION_DIR
+$env:PYO3_TEST_OWN_GIL_EXTENSION_DIR = Join-Path $target 'debug'
+try {
+    cargo test -p pyo3 --test test_subinterpreter_state
+} finally {
+    Remove-Item Env:PYO3_TEST_OWN_GIL_EXTENSION_DIR
+}
 ```
-
-Leave Python assertions enabled. A target reporting zero tests skipped the case. The lab runner treats that as a failure.
 
 ## Module state, retry, and cleanup
 
