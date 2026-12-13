@@ -37,7 +37,7 @@ fn read_probe_state<'py>(module: &Bound<'py, PyModule>) -> PyResult<Bound<'py, P
         .into_bound(module.py())))
 }
 
-#[cfg(panic = "unwind")]
+#[cfg(all(wip_feature_std, panic = "unwind"))]
 #[pyfunction(pass_module)]
 fn panic_in_factory(module: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3::pymodule_state!(state_checks, module, || panic!("test factory unwound"))?;
@@ -58,7 +58,7 @@ fn wrapped_identity(module: &Bound<'_, PyModule>) -> PyResult<bool> {
 fn state_checks(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(drop_marker, module)?)?;
     module.add_function(wrap_pyfunction!(read_probe_state, module)?)?;
-    #[cfg(panic = "unwind")]
+    #[cfg(all(wip_feature_std, panic = "unwind"))]
     module.add_function(wrap_pyfunction!(panic_in_factory, module)?)?;
     module.add_function(wrap_pyfunction!(wrapped_identity, module)?)
 }

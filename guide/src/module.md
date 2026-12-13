@@ -209,7 +209,7 @@ Prefer a form which does not take the module where possible: an initializer whic
 
 ## An audited module with its own GIL
 
-On conventional CPython 3.12 through 3.14, an extension built against the full C API can declare `#[pymodule(unsafe(own_gil))]`. CPython can then load the same extension into interpreters with separate global interpreter locks. On CPython 3.12 and later, an ordinary module explicitly declares that it does not support multiple interpreters. A subinterpreter that checks extensions now rejects it before its initializer runs, even if it shares the main GIL and imports it first.
+On conventional CPython 3.12 through 3.14, an extension built against the full C API can declare `#[pymodule(unsafe(own_gil))]`. CPython can then load the same extension into interpreters with separate global interpreter locks. An ordinary module built for the CPython 3.12 or later API explicitly declares that it does not support multiple interpreters. A subinterpreter that checks extensions rejects a module with this declaration before its initializer runs, even if it shares the main GIL and imports it first. Wheels built for an earlier stable ABI omit this slot.
 
 Use `#[pyfunction(pass_module)]` to receive the module instance that owns a call. Inside the function, `pyo3::pymodule_state!(path_to_module, module, || factory.call0())` retrieves that instance's Python object. Each instance starts empty. Its first successful factory call stores a strong reference. Failure leaves the slot available for retry. The garbage collector can see the stored object and release cycles. A dict, list, or namespace can hold several variables in that one slot.
 
