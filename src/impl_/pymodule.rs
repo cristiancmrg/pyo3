@@ -238,12 +238,20 @@ impl ModuleDef {
         }
         // Check before accessing the cached module, even when its exec slot is skipped.
         err::error_on_negative(py, unsafe { self.check_interpreter() })?;
-        #[cfg(all(windows, Py_LIMITED_API, not(Py_3_10), not(any(PyPy, GraalPy))))]
-        if self.module.get(py).is_some() {
-            // Python 3.9's python3.dll lacks PyInterpreterState_Get.
-            return Err(PyImportError::new_err(
-                "PyO3 modules compiled for the stable API on Windows targeting Python 3.9 may only be initialized once per interpreter process",
-            ));
+        cfg_select! {
+            all(windows, Py_LIMITED_API, not(Py_3_10), not(any(PyPy, GraalPy))) => {
+                // Python 3.9's python3.dll lacks PyInterpreterState_Get.
+                if self.module.get(py).is_some() {
+                    return Err(PyImportError::new_err(
+                        "PyO3 modules compiled for the stable API on Windows targeting Python 3.9 may only be initialized once per interpreter process",
+                    ));
+                }
+            }
+            _ => {
+                if let Some(cached) = self.module.get(py) {
+                    return Ok(cached.clone_ref(py));
+                }
+            }
         }
 
         // Resolve the spec factory in the interpreter constructing the module.

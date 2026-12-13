@@ -16,15 +16,20 @@ mod subinterpreters;
 static INITIALIZATIONS: AtomicUsize = AtomicUsize::new(0);
 static FAIL_NEXT_IMPORT: AtomicBool = AtomicBool::new(false);
 
+#[pyfunction]
+fn wrap_guarded_module(py: Python<'_>) -> Py<PyModule> {
+    pyo3::wrap_pymodule!(guarded_extension)(py)
+}
+
 #[pymodule]
-fn guarded_extension(_module: &Bound<'_, PyModule>) -> PyResult<()> {
+fn guarded_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     INITIALIZATIONS.fetch_add(1, Ordering::Relaxed);
     if FAIL_NEXT_IMPORT.swap(false, Ordering::Relaxed) {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "initializer failed",
         ));
     }
-    Ok(())
+    module.add_function(wrap_pyfunction!(wrap_guarded_module, module)?)
 }
 
 const CHECK_REJECTION: &CStr = cr#"
@@ -112,5 +117,17 @@ assert original.marker is marker
 "#,
     )?;
     assert_eq!(INITIALIZATIONS.load(Ordering::Relaxed), 3);
+    runtime.run(
+        cr#"
+import types
+wrapped = guarded_extension.wrap_guarded_module()
+factory = types.SimpleNamespace
+try:
+    del types.SimpleNamespace
+    assert guarded_extension.wrap_guarded_module() is wrapped
+finally:
+    types.SimpleNamespace = factory
+"#,
+    )?;
     Ok(())
 }
